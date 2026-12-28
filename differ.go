@@ -10,6 +10,9 @@ type differ struct {
 	right     *mendoza.HashList
 	hashIndex *mendoza.HashIndex
 	options   *Options
+
+	// Lookups for slices in left, shared between the candidates which refer to the same slice.
+	sliceLookups map[int]*sliceLookup
 }
 
 // Creates a patch which can be applied to the left document to produce the right document.
@@ -536,65 +539,73 @@ type sliceRequestData struct {
 
 type sliceAlias struct {
 	elementIdx     int
-	prevIsAdjacent bool
 	nextIsAdjacent bool
+}
+
+// sliceLookup finds elements of a left-side slice by hash.
+type sliceLookup struct {
+	hashes   []mendoza.Hash
+	firstIdx map[mendoza.Hash]int
+}
+
+func (d *differ) sliceLookupFor(idx int) *sliceLookup {
+	if lookup, ok := d.sliceLookups[idx]; ok {
+		return lookup
+	}
+
+	lookup := &sliceLookup{firstIdx: map[mendoza.Hash]int{}}
+	for it := d.left.Iter(idx); !it.IsDone(); it.Next() {
+		hash := it.GetEntry().Hash
+		if _, ok := lookup.firstIdx[hash]; !ok {
+			lookup.firstIdx[hash] = len(lookup.hashes)
+		}
+		lookup.hashes = append(lookup.hashes, hash)
+	}
+
+	if d.sliceLookups == nil {
+		d.sliceLookups = map[int]*sliceLookup{}
+	}
+	d.sliceLookups[idx] = lookup
+	return lookup
 }
 
 type sliceCandidate struct {
 	alias      map[int]sliceAlias
+	lookup     *sliceLookup
 	requestIdx int
 	contextIdx int
 }
 
-func (sc *sliceCandidate) init(contextIdx int, requestIdx int) {
+func (sc *sliceCandidate) init(lookup *sliceLookup, contextIdx int, requestIdx int) {
 	sc.alias = map[int]sliceAlias{}
+	sc.lookup = lookup
 	sc.requestIdx = requestIdx
 	sc.contextIdx = contextIdx
 }
 
-func (sc *sliceCandidate) insertAlias(target mendoza.Reference, source mendoza.Reference, size int) {
+// insertAlias finds an equal element in the candidate. It prefers the element which is adjacent to
+// the previous alias, and otherwise uses the first one. This avoids visiting every equal element,
+// which is quadratic when a value is repeated many times.
+func (sc *sliceCandidate) insertAlias(targetIdx int, hash mendoza.Hash) {
 	// We assume here that you'll only invoke this method in the same order
 	// as you want to build the array.
 
-	current, ok := sc.alias[target.Index]
-
-	if ok && current.prevIsAdjacent {
-		// Once we've found something which is adjacent. Don't look any further.
+	firstIdx, ok := sc.lookup.firstIdx[hash]
+	if !ok {
 		return
 	}
 
-	if prevSource, prevOk := sc.alias[target.Index-1]; prevOk {
-		if prevSource.elementIdx+1 == source.Index {
-			// This one is perfectly adjacent. Use it!
-			sc.alias[target.Index] = sliceAlias{
-				elementIdx:     source.Index,
-				prevIsAdjacent: true,
-			}
-			prevSource.nextIsAdjacent = true
-			sc.alias[target.Index-1] = prevSource
+	if prev, prevOk := sc.alias[targetIdx-1]; prevOk {
+		nextIdx := prev.elementIdx + 1
+		if nextIdx < len(sc.lookup.hashes) && sc.lookup.hashes[nextIdx] == hash {
+			sc.alias[targetIdx] = sliceAlias{elementIdx: nextIdx}
+			prev.nextIsAdjacent = true
+			sc.alias[targetIdx-1] = prev
 			return
 		}
-
-		if source.Index <= prevSource.elementIdx {
-			// We want to prefer values that are _after_ the previous index.
-
-			if ok {
-				// However, we can only return if we've already found a value.
-				// Otherwise we must use this new value.
-				return
-			}
-		}
 	}
 
-	if ok && current.elementIdx < source.Index {
-		// Prefer smaller over larger
-		return
-	}
-
-	sc.alias[target.Index] = sliceAlias{
-		elementIdx:     source.Index,
-		prevIsAdjacent: false,
-	}
+	sc.alias[targetIdx] = sliceAlias{elementIdx: firstIdx}
 }
 
 func (d *differ) reconstructSlice(idx int, reqs []request) {
@@ -609,7 +620,7 @@ func (d *differ) reconstructSlice(idx int, reqs []request) {
 		}
 
 		cand := sliceCandidate{}
-		cand.init(req.primaryIdx, i)
+		cand.init(d.sliceLookupFor(req.primaryIdx), req.primaryIdx, i)
 		candidates = append(candidates, cand)
 	}
 
@@ -617,15 +628,8 @@ func (d *differ) reconstructSlice(idx int, reqs []request) {
 		elementEntry := it.GetEntry()
 		elementRequests = append(elementRequests, nil)
 
-		for _, otherIdx := range d.hashIndex.Data[elementEntry.Hash] {
-			otherEntry := d.left.Entries[otherIdx]
-
-			for candIdx := range candidates {
-				cand := &candidates[candIdx]
-				if cand.contextIdx == otherEntry.Parent {
-					cand.insertAlias(elementEntry.Reference, otherEntry.Reference, elementEntry.Size)
-				}
-			}
+		for candIdx := range candidates {
+			candidates[candIdx].insertAlias(elementEntry.Reference.Index, elementEntry.Hash)
 		}
 	}
 
